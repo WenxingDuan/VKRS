@@ -42,6 +42,7 @@ MusicLib/
     cover.jpg|cover.png (optional)
 ```
 - macOS: `brew install libsndfile` for `soundfile` to decode.
+- Ubuntu (apt): `sudo apt-get update && sudo apt-get install -y python3-venv python3-pip nodejs npm nginx libsndfile1`
 
 ## Development Quick Start
 ```bash
@@ -60,7 +61,7 @@ export FLASK_RUN_PORT=5000
 flask run --reload
 ```
 
-## One-Command Deploy (local)
+## One-Command Deploy (macOS / Homebrew nginx)
 Runs end-to-end: stop old Gunicorn, cap/rotate log, install deps, build frontend, sync assets, configure nginx, start backend.
 ```bash
 sudo PYTHON_BIN=python3.12 \
@@ -77,6 +78,19 @@ Key env vars (defaults in parentheses):
 - `SKIP_BACKEND_START` (`0`), `SKIP_NGINX` (`0`).
 
 After running, visit `http://radio.local/` (add `127.0.0.1 radio.local` to `/etc/hosts` if needed). API base: `http://127.0.0.1:8000/`.
+
+## One-Command Deploy (Ubuntu)
+`setup_radio_ubuntu.sh` targets the default Ubuntu layout (/etc/nginx, system OpenSSL, apt packages). It performs the same steps: stop old Gunicorn, cap/rotate log, install deps, build frontend, sync assets, configure nginx, start backend.
+```bash
+sudo PYTHON_BIN=python3.12 \
+SERVER_NAME=radio.local \
+BACKEND_HOST=127.0.0.1 \
+BACKEND_PORT=8000 \
+GUNICORN_TIMEOUT=600 \
+./scripts/setup_radio_ubuntu.sh
+```
+Key env vars mirror the macOS script: `MUSIC_LIBRARY`, `PUBLIC_DIR`, `WORKER_CLASS`, `DEFAULT_PLAY_MODE`, `SKIP_BACKEND_START`, `SKIP_NGINX`, `NGINX_CONF_DIR` (defaults to /etc/nginx on Ubuntu).
+After running, ensure `/etc/hosts` has `127.0.0.1 radio.local`, then open `http://radio.local/`.
 
 ## API Cheatsheet
 - `GET /api/albums` — library listing with cover URLs
@@ -98,4 +112,3 @@ After running, visit `http://radio.local/` (add `127.0.0.1 radio.local` to `/etc
 - Stop backend: `kill $(cat run/radio.pid)`
 - Logs: `logs/radio.log` auto-truncated at ~10 MB, previous at `logs/radio.log.1`.
 - Redeploy: rerun the setup script (can set `SKIP_NGINX=1` to avoid touching nginx).
-

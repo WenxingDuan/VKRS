@@ -1,114 +1,183 @@
-# Video Killed the Radio Star
+# VKRS
 
-Synchronized, lossless web radio built with Flask + React (Vite + Tailwind). The server keeps a single global playhead; every listener hears the same track in sync while the browser buffers audio locally with the Web Audio API.
+VKRS is being rebuilt as a synchronized private web radio system.
 
-## Highlights
-- One library, many listeners: shared play/pause/next/seek state across all clients.
-- Lossless playback: FLAC served directly; browser decodes and buffers whole tracks.
-- Resilient frontend: guarded Web Audio scheduling to avoid double-audio issues, LRU audio cache to constrain memory.
-- Fast boot: single setup script installs deps, builds frontend, syncs assets, configures nginx, launches Gunicorn.
-- Log safety: backend log capped to ~10 MB with a rotated copy (`radio.log.1`).
+The old Flask backend and prototype React frontend have been removed. The current source tree is the start of the new Java/Spring Boot implementation described in [PROJECT_MEMORY.md](PROJECT_MEMORY.md).
 
-## Stack
-- Backend: Python + Flask, Gunicorn, soundfile for decoding, nginx as static proxy.
-- Frontend: React 19, Vite, Tailwind, Axios, Web Audio API.
+## Current Stack
 
-## Repo Layout
-```
+- Backend: Java 21, Spring Boot 3.5, Spring Web MVC
+- Database: SQLite, Flyway migrations
+- Build: Gradle Kotlin DSL
+- Frontend: TypeScript, React, Vite, TanStack Query
+- Audio strategy: original-file playback through browser-native HTTP Range media endpoints, with lossless formats preferred
+- Default audio extensions: `flac`, `wav`, `wave`, `mp3`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `webm`, `aif`, `aiff`, `aifc`, `alac`, `ape`, `mka`, `wma`
+
+## Repository Layout
+
+```text
 .
-├── MusicLib/                 # Sample FLAC library (replace with your own)
-├── backend/                  # Flask app and player core
-│   ├── app.py                # Routes
-│   ├── library.py            # Library scan + cover detection
-│   ├── player_state.py       # Shared playhead state
-│   ├── radio.py              # Broadcast/track advancement
-│   └── requirements.txt
-├── frontend/                 # Vite/React UI
-│   └── src/App.tsx           # Player UI + Web Audio logic
-├── deploy/frontend/          # Synced build artifacts for nginx
-├── logs/radio.log            # Backend log (capped)
-├── run/radio.pid             # Gunicorn PID
-└── scripts/                  # Setup + nginx helpers
+├── PROJECT_MEMORY.md       # retained design plan and product memory
+├── server/                 # new Spring Boot backend
+├── frontend/               # new React frontend
+├── scripts/dev_env.ps1     # local environment loader
+├── MusicLib/               # ignored local test music library
+└── gradle-*/               # ignored local Gradle distribution
 ```
 
-## Prerequisites
-- Python 3.12 (>=3.10 works) and Node.js 18+
-- FLAC library, organized as:
-```
-MusicLib/
-  Album/
-    01 - Track.flac
-    02 - Track.flac
-    cover.jpg|cover.png (optional)
-```
-- macOS: `brew install libsndfile` for `soundfile` to decode.
-- Ubuntu (apt): `sudo apt-get update && sudo apt-get install -y python3-venv python3-pip nodejs npm nginx libsndfile1`
+## Local Environment
 
-## Development Quick Start
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r backend/requirements.txt
+From PowerShell at the repository root:
 
-cd frontend
+```powershell
+. .\scripts\dev_env.ps1
+```
+
+The script prepares this shell process to use:
+
+- JDK 21
+- the local root-level Gradle distribution, if present
+- existing Node, npm, ffmpeg, Docker, and SQLite tools
+
+## Backend Commands
+
+```powershell
+gradle :server:test
+gradle :server:bootRun
+gradle :server:bootJar
+```
+
+The backend defaults to:
+
+- server port: `8080`
+- data directory: `./data`
+- SQLite database: `./data/vkrs.db`
+- library root: `./MusicLib`
+- ffprobe executable: `ffprobe`
+- ffmpeg executable for embedded cover extraction: `ffmpeg`
+
+Environment overrides:
+
+```text
+VKRS_SERVER_PORT
+VKRS_DATA_DIR
+VKRS_LIBRARY_ROOT
+VKRS_FFPROBE_PATH
+VKRS_FFMPEG_PATH
+VKRS_DEFAULT_STATION_ID
+VKRS_CONTROL_TOKEN
+VKRS_MEDIA_ALLOWED_EXTENSIONS
+```
+
+`VKRS_MEDIA_ALLOWED_EXTENSIONS` can be supplied as a comma-separated list when the default scanner whitelist needs to be changed. The backend has MIME mappings for the default list and for `mp4` when it is explicitly enabled.
+
+## Control Password
+
+Set `VKRS_CONTROL_TOKEN` before exposing VKRS beyond a private local machine. When this value is configured, mutating control endpoints require the same value in `X-VKRS-Control-Token`; the frontend asks for it as the control password and stores it in the browser.
+
+Read-only catalog, media, station status, and SSE endpoints remain available to listeners.
+
+## Frontend Commands
+
+From `frontend/`:
+
+```powershell
 npm install
-npm run dev  # Vite dev server
-```
-Backend (dev):
-```bash
-export FLASK_APP=backend.app
-export FLASK_RUN_PORT=5000
-flask run --reload
+npm run build
+npm run dev
 ```
 
-## One-Command Deploy (macOS / Homebrew nginx)
-Runs end-to-end: stop old Gunicorn, cap/rotate log, install deps, build frontend, sync assets, configure nginx, start backend.
-```bash
-sudo PYTHON_BIN=python3.12 \
-NGINX_CONF_DIR=/opt/homebrew/etc/nginx \
-GUNICORN_TIMEOUT=600 \
-./scripts/setup_radio.sh
+Run the backend and frontend in two foreground terminals during development. The Vite dev server defaults to `http://localhost:5173` and proxies `/api` plus `/actuator` to `http://localhost:8080`. Set `VITE_API_BASE_URL` only when the frontend should call a different backend origin.
+
+## Production Package
+
+The production Spring Boot jar includes the built frontend. From the repository root:
+
+```powershell
+gradle :server:bootJar
 ```
-Key env vars (defaults in parentheses):
-- `MUSIC_LIBRARY` (`./MusicLib`): FLAC library root.
-- `BACKEND_HOST`/`BACKEND_PORT` (`127.0.0.1`/`8000`): Gunicorn bind.
-- `SERVER_NAME` (`radio.local`): nginx server_name.
-- `PUBLIC_DIR` (`./deploy/frontend`): where the built UI is synced.
-- `WORKER_CLASS` (`sync`), `GUNICORN_TIMEOUT` (`300`), `DEFAULT_PLAY_MODE` (`sequential`).
-- `SKIP_BACKEND_START` (`0`), `SKIP_NGINX` (`0`).
 
-After running, visit `http://radio.local/` (add `127.0.0.1 radio.local` to `/etc/hosts` if needed). API base: `http://127.0.0.1:8000/`.
+Run it with explicit server settings:
 
-## One-Command Deploy (Ubuntu)
-`setup_radio_ubuntu.sh` targets the default Ubuntu layout (/etc/nginx, system OpenSSL, apt packages). It performs the same steps: stop old Gunicorn, cap/rotate log, install deps, build frontend, sync assets, configure nginx, start backend.
-```bash
-sudo PYTHON_BIN=python3.12 \
-SERVER_NAME=radio.local \
-BACKEND_HOST=127.0.0.1 \
-BACKEND_PORT=8000 \
-GUNICORN_TIMEOUT=600 \
-./scripts/setup_radio_ubuntu.sh
+```powershell
+$env:VKRS_LIBRARY_ROOT="D:\Music"
+$env:VKRS_DATA_DIR="D:\vkrs-data"
+$env:VKRS_CONTROL_TOKEN="change-this-control-password"
+java -jar .\server\build\libs\server-0.1.0-SNAPSHOT.jar
 ```
-Key env vars mirror the macOS script: `MUSIC_LIBRARY`, `PUBLIC_DIR`, `WORKER_CLASS`, `DEFAULT_PLAY_MODE`, `SKIP_BACKEND_START`, `SKIP_NGINX`, `NGINX_CONF_DIR` (defaults to /etc/nginx on Ubuntu).
-After running, ensure `/etc/hosts` has `127.0.0.1 radio.local`, then open `http://radio.local/`.
 
-## API Cheatsheet
-- `GET /api/albums` — library listing with cover URLs
-- `GET /api/status` — current album/track/position/mode
-- `POST /api/play`, `/api/pause`
-- `POST /api/next`, `/api/previous`
-- `POST /api/play_track` — `{album, filename}`
-- `POST /api/seek` — `{position: seconds}`
-- `POST /api/set_mode` — `{mode: sequential|random}`
-- `GET /api/tracks/<album>/<track>` — full FLAC
-- `GET /cover/<album>` — cover art
+Then open `http://localhost:8080`. The same process serves the React UI, `/api`, `/actuator`, and media streams.
 
-## Playback Model
-- Server maintains a monotonic playhead; `RadioBroadcast` advances tracks when they end.
-- Frontend polls status (3s active-tab interval) and resyncs Web Audio only when drift exceeds a threshold.
-- Audio cache keeps up to 4 decoded buffers; ArrayBuffers are released after decode to save memory.
+For server deployment, use the production profile:
 
-## Operations
-- Stop backend: `kill $(cat run/radio.pid)`
-- Logs: `logs/radio.log` auto-truncated at ~10 MB, previous at `logs/radio.log.1`.
-- Redeploy: rerun the setup script (can set `SKIP_NGINX=1` to avoid touching nginx).
+```powershell
+$env:SPRING_PROFILES_ACTIVE="prod"
+$env:VKRS_LIBRARY_ROOT="D:\Music"
+$env:VKRS_DATA_DIR="D:\vkrs-data"
+$env:VKRS_CONTROL_TOKEN="change-this-control-password"
+java -jar .\server\build\libs\server-0.1.0-SNAPSHOT.jar
+```
+
+Reverse-proxy examples are available in:
+
+- `deploy/Caddyfile.example`
+- `deploy/nginx.conf.example`
+
+They proxy all traffic to Spring Boot and include settings for SSE and HTTP Range media requests.
+
+Optional Docker image after building the jar:
+
+```powershell
+docker build -t vkrs:local .
+docker run --rm -p 8080:8080 --env-file .\deploy\vkrs.env.example -v "D:\Music:/music:ro" -v "D:\vkrs-data:/data" vkrs:local
+```
+
+Use a real env file instead of the example password before exposing the service.
+
+## Current API
+
+Available endpoints:
+
+```text
+GET /api/system/status
+GET /api/catalog/albums
+GET /api/catalog/albums/{albumId}
+POST /api/catalog/rescan
+GET /api/catalog/scan-status
+GET /api/media/tracks/{trackId}/stream
+GET /api/media/albums/{albumId}/cover
+GET /api/stations/{stationId}/status
+GET /api/stations/{stationId}/events
+POST /api/stations/{stationId}/play
+POST /api/stations/{stationId}/pause
+POST /api/stations/{stationId}/seek
+POST /api/stations/{stationId}/next
+POST /api/stations/{stationId}/previous
+POST /api/stations/{stationId}/play-track
+POST /api/stations/{stationId}/mode
+GET /actuator/health
+```
+
+Implemented so far:
+
+- SQLite schema migration
+- manual library rescan
+- album/track catalog listing
+- embedded metadata parsing through ffprobe, with directory and filename fallback
+- album grouping across `Disc 1`, `CD2`, and similar disc subfolders
+- filename fallback for `01 - Title`, `03 - Artist - Title`, `1-03 - Title`, and similar patterns
+- original media file streaming with HTTP Range support
+- default scan support for FLAC, WAV/WAVE, MP3, M4A, AAC, OGG/OGA, OPUS, WebM, AIFF/AIF/AIFC, ALAC, APE, MKA, and WMA files
+- cover serving from album folder images such as `cover`, `folder`, `front`, `album`, `artwork`, `jacket`, and `sleeve`
+- embedded album cover extraction through ffmpeg into the local `data/covers` cache when no folder cover exists
+- persistent station playback timeline
+- play, pause, seek, next, previous, play-track, and mode commands
+- control password enforcement for station commands and catalog rescan when `VKRS_CONTROL_TOKEN` is configured
+- SSE station snapshot stream
+- automatic end-of-track transition scheduling
+- React web UI with album browser, track list, station controls, SSE updates, and browser audio sync
+- production boot jar packaging that serves the built frontend
+- radio-console status metrics for listener count, server time offset, snapshot freshness, and audio format support
+- browser-side lossless format compatibility detection
+
+Server hardening, reverse-proxy examples, and real-device playback checks remain next according to `PROJECT_MEMORY.md`.

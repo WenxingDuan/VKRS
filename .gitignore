@@ -19,6 +19,14 @@ frontend/node_modules/
 frontend/.vite/
 frontend/dist/
 
+# Java/Gradle
+.gradle/
+build/
+server/build/
+
+# Local tool distributions
+gradle-*/
+
 # Built/static artifacts
 deploy/frontend/
 
@@ -27,6 +35,7 @@ deploy/frontend/
 .env.*
 
 # Runtime files
+data/
 logs/
 run/
 *.pid

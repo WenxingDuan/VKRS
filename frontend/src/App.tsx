@@ -1,916 +1,626 @@
-import axios from "axios"
-import type { ReactNode } from "react"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Clock3,
+  Disc3,
+  FileAudio,
+  KeyRound,
+  ListMusic,
+  Loader2,
+  Lock,
+  Pause,
+  Play,
+  Radio,
+  RotateCw,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Users,
+  Volume2,
+  Wifi,
+  WifiOff
+} from "lucide-react";
+import {
+  ApiError,
+  api,
+  apiUrl,
+  clearControlToken,
+  hasControlToken,
+  setControlToken,
+  type Album,
+  type PlaybackMode,
+  type StationSnapshot,
+  type Track
+} from "./api/client";
+import { subscribeToStation, type StationConnectionState } from "./events/stationEvents";
+import { detectAudioSupport } from "./audio/AudioEngine";
+import { useAudioSync } from "./hooks/useAudioSync";
 
-type TrackMeta = {
-  title: string
-  filename: string
-  duration: number
-}
+const STATION_ID = "main";
+const stationQueryKey = ["station", STATION_ID] as const;
 
-type AlbumMeta = {
-  album: string
-  cover_url?: string
-  tracks: TrackMeta[]
-}
+export default function App() {
+  const queryClient = useQueryClient();
+  const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(null);
+  const [connectionState, setConnectionState] = useState<StationConnectionState>("connecting");
+  const [eventErrorCount, setEventErrorCount] = useState(0);
+  const [controlPassword, setControlPasswordValue] = useState("");
+  const [controlDialogOpen, setControlDialogOpen] = useState(false);
+  const [controlAuthError, setControlAuthError] = useState<string | null>(null);
+  const [controlAuthorized, setControlAuthorized] = useState(() => hasControlToken());
+  const [stationListenerCount, setStationListenerCount] = useState(0);
+  const [serverOffsetMs, setServerOffsetMs] = useState<number | null>(null);
+  const [lastSnapshotAt, setLastSnapshotAt] = useState<number | null>(null);
+  const pendingControlAction = useRef<(() => void) | null>(null);
 
-type PlayerStatus = {
-  album: string | null
-  track: string | null
-  title: string | null
-  position: number
-  duration: number
-  is_playing: boolean
-  mode: "sequential" | "random"
-  cover_url?: string | null
-}
+  const systemQuery = useQuery({
+    queryKey: ["system"],
+    queryFn: api.systemStatus
+  });
+  const albumsQuery = useQuery({
+    queryKey: ["albums"],
+    queryFn: api.listAlbums
+  });
+  const scanStatusQuery = useQuery({
+    queryKey: ["scan-status"],
+    queryFn: api.scanStatus,
+    refetchInterval: (query) => (query.state.data?.scanning ? 1000 : false)
+  });
+  const stationQuery = useQuery({
+    queryKey: stationQueryKey,
+    queryFn: () => api.stationStatus(STATION_ID)
+  });
 
-type TrackBufferEntry = {
-  arrayBuffer?: ArrayBuffer
-  audioBuffer?: AudioBuffer
-  duration?: number
-}
+  const albums = albumsQuery.data ?? [];
+  const station = stationQuery.data ?? null;
+  const selectedAlbum = albums.find((album) => album.id === selectedAlbumId) ?? albums[0] ?? null;
+  const currentAlbum = station?.track ? albums.find((album) => album.id === station.track?.albumId) ?? null : null;
+  const currentCoverUrl = station?.track?.coverUrl ?? currentAlbum?.coverUrl ?? null;
+  const totalTracks = albums.reduce((sum, album) => sum + album.trackCount, 0);
+  const { audioState, unlockAudio } = useAudioSync(station);
+  const nowPosition = useDisplayPosition(station, audioState.currentTime, audioState.paused || audioState.locked);
+  const [scrubPosition, setScrubPosition] = useState<number | null>(null);
+  const displayPosition = scrubPosition ?? nowPosition;
+  const duration = station?.track?.durationSeconds ?? audioState.duration;
+  const controlAuthRequired = systemQuery.data?.controlAuthRequired ?? false;
+  const displayListenerCount = stationListenerCount || station?.listenerCount || 0;
+  const audioSupport = useMemo(() => detectAudioSupport(station?.track?.mimeType), [station?.track?.mimeType]);
 
-const MAX_TRACK_CACHE = 4
-const STATUS_POLL_MS = 3000
-
-const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "")
-
-const api = axios.create({
-  baseURL: API_BASE || undefined,
-  timeout: 10_000,
-})
-
-const buildUrl = (path?: string | null) => {
-  if (!path) return ""
-  if (path.startsWith("http://") || path.startsWith("https://")) {
-    return path
-  }
-  if (!API_BASE) {
-    return path
-  }
-  return path.startsWith("/") ? `${API_BASE}${path}` : `${API_BASE}/${path}`
-}
-
-const formatTime = (seconds?: number | null) => {
-  if (seconds === undefined || seconds === null || Number.isNaN(seconds)) {
-    return "--:--"
-  }
-  const total = Math.floor(seconds)
-  const mins = Math.floor(total / 60)
-  const secs = (total % 60).toString().padStart(2, "0")
-  return `${mins}:${secs}`
-}
-
-const classNames = (...classes: Array<string | undefined | null | false>) =>
-  classes.filter(Boolean).join(" ")
-
-const IconButton = ({
-  label,
-  onClick,
-  children,
-  disabled,
-  active = false,
-}: {
-  label: string
-  onClick: () => void
-  children: ReactNode
-  disabled?: boolean
-  active?: boolean
-}) => (
-  <button
-    type="button"
-    onClick={onClick}
-    disabled={disabled}
-    aria-label={label}
-    className={classNames(
-      "rounded-full border border-transparent p-2 transition",
-      active
-        ? "bg-brand-500 text-white shadow"
-        : "bg-white/90 text-slate-600 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-200",
-      disabled && "opacity-60 cursor-not-allowed"
-    )}
-  >
-    {children}
-  </button>
-)
-
-function App() {
-  const [albums, setAlbums] = useState<AlbumMeta[]>([])
-  const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null)
-  const [status, setStatus] = useState<PlayerStatus | null>(null)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [isLoading, setIsLoading] = useState(true)
-  const [mutatingAction, setMutatingAction] = useState<string | null>(null)
-  const [isSeeking, setIsSeeking] = useState(false)
-  const [seekValue, setSeekValue] = useState(0)
-  const playbackUnlockedRef = useRef(false)
-  const audioCtxRef = useRef<AudioContext | null>(null)
-  const gainNodeRef = useRef<GainNode | null>(null)
-  const trackCacheRef = useRef<Map<string, TrackBufferEntry>>(new Map())
-  const cacheOrderRef = useRef<string[]>([])
-  const currentTrackKeyRef = useRef<string | null>(null)
-  const currentSourceRef = useRef<AudioBufferSourceNode | null>(null)
-  const playbackRequestIdRef = useRef(0)
-  const playbackAnchorRef = useRef<{
-    trackKey: string
-    startPosition: number
-    contextStart: number
-  } | null>(null)
-  const pausedPositionRef = useRef<number | null>(null)
-  const [darkMode, setDarkMode] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches)
-  const [isDocumentVisible, setIsDocumentVisible] = useState(() => !document.hidden)
-
-  const getTrackKey = useCallback((album?: string | null, track?: string | null) => {
-    return album && track ? `${album}::${track}` : null
-  }, [])
-
-  const touchCacheKey = useCallback((key: string) => {
-    const order = cacheOrderRef.current
-    const existingIndex = order.indexOf(key)
-    if (existingIndex !== -1) {
-      order.splice(existingIndex, 1)
+  useEffect(() => {
+    const preferredAlbumId = station?.track?.albumId ?? albums[0]?.id ?? null;
+    if (!selectedAlbumId && preferredAlbumId) {
+      setSelectedAlbumId(preferredAlbumId);
     }
-    order.push(key)
-  }, [])
+  }, [albums, selectedAlbumId, station?.track?.albumId]);
 
-  const enforceCacheLimit = useCallback(
-    (protectedKey?: string) => {
-      const cache = trackCacheRef.current
-      const order = cacheOrderRef.current
-      if (order.length <= MAX_TRACK_CACHE) return
+  useEffect(() => {
+    const subscription = subscribeToStation(
+      STATION_ID,
+      (snapshot) => {
+        setStationListenerCount(snapshot.listenerCount);
+        setServerOffsetMs(snapshot.serverTimeEpochMillis - Date.now());
+        setLastSnapshotAt(Date.now());
+        queryClient.setQueryData<StationSnapshot>(stationQueryKey, (current) => {
+          if (current && current.version > snapshot.version) {
+            return current;
+          }
+          return snapshot;
+        });
+      },
+      setStationListenerCount,
+      setConnectionState,
+      () => setEventErrorCount((count) => count + 1)
+    );
+    return subscription.close;
+  }, [queryClient]);
 
-      for (let i = 0; i < order.length && order.length > MAX_TRACK_CACHE; i++) {
-        const candidate = order[i]
-        if (candidate === protectedKey || candidate === currentTrackKeyRef.current) {
-          continue
-        }
-        cache.delete(candidate)
-        order.splice(i, 1)
-        i -= 1
-      }
+  const openControlDialog = (message: string | null = null) => {
+    setControlPasswordValue("");
+    setControlAuthError(message);
+    setControlDialogOpen(true);
+  };
 
-      while (order.length > MAX_TRACK_CACHE) {
-        const fallback = order.shift()
-        if (!fallback) break
-        cache.delete(fallback)
-      }
+  const runProtected = (action: () => void) => {
+    if (controlAuthRequired && !hasControlToken()) {
+      pendingControlAction.current = action;
+      openControlDialog();
+      return;
+    }
+    pendingControlAction.current = action;
+    action();
+  };
+
+  const handleControlError = (error: Error) => {
+    if (isUnauthorizedError(error)) {
+      clearControlToken();
+      setControlAuthorized(false);
+      openControlDialog("密码不正确或已经失效");
+    }
+  };
+
+  const commandMutation = useMutation({
+    mutationFn: (command: () => Promise<StationSnapshot>) => command(),
+    onSuccess: (snapshot) => {
+      setControlAuthorized(controlAuthRequired && hasControlToken());
+      queryClient.setQueryData(stationQueryKey, snapshot);
     },
-    []
-  )
+    onError: handleControlError
+  });
 
-  const stopCurrentSource = useCallback(() => {
-    if (currentSourceRef.current) {
-      try {
-        currentSourceRef.current.stop()
-      } catch {
-        // ignore stopping errors
-      }
-      currentSourceRef.current.disconnect()
-      currentSourceRef.current = null
-    }
-  }, [])
-
-  const cancelPendingPlayback = useCallback(() => {
-    playbackRequestIdRef.current += 1
-  }, [])
-
-  const resetPlaybackState = useCallback(() => {
-    cancelPendingPlayback()
-    playbackAnchorRef.current = null
-    pausedPositionRef.current = null
-    stopCurrentSource()
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => undefined)
-      audioCtxRef.current = null
-      gainNodeRef.current = null
-    }
-  }, [cancelPendingPlayback, stopCurrentSource])
-
-  const ensureAudioContext = useCallback(() => {
-    if (!audioCtxRef.current) {
-      const ctx = new AudioContext()
-      const gain = ctx.createGain()
-      gain.connect(ctx.destination)
-      audioCtxRef.current = ctx
-      gainNodeRef.current = gain
-    }
-    return audioCtxRef.current!
-  }, [])
-
-  const ensureTrackEntry = useCallback(
-    async (album: string, track: string, durationHint?: number) => {
-      const key = getTrackKey(album, track)
-      if (!key) {
-        return null
-      }
-      const cache = trackCacheRef.current
-      let entry = cache.get(key)
-      if (!entry) {
-        entry = {}
-        cache.set(key, entry)
-      }
-      touchCacheKey(key)
-      if (!entry.audioBuffer) {
-        if (!entry.arrayBuffer) {
-          const encodedAlbum = encodeURIComponent(album)
-          const encodedTrack = encodeURIComponent(track)
-          const { data } = await api.get<ArrayBuffer>(
-            `/api/tracks/${encodedAlbum}/${encodedTrack}`,
-            {
-              responseType: "arraybuffer",
-            }
-          )
-          entry.arrayBuffer = data
-          entry.duration = durationHint
-        }
-        const bufferData = entry.arrayBuffer
-        if (!bufferData) {
-          return null
-        }
-        const ctx = ensureAudioContext()
-        const buffer = await ctx.decodeAudioData(bufferData.slice(0))
-        entry.audioBuffer = buffer
-        entry.duration = buffer.duration
-        entry.arrayBuffer = undefined
-      }
-      enforceCacheLimit(key)
-      return { key, entry }
+  const scanMutation = useMutation({
+    mutationFn: api.rescan,
+    onSuccess: () => {
+      setControlAuthorized(controlAuthRequired && hasControlToken());
+      void queryClient.invalidateQueries({ queryKey: ["albums"] });
+      void queryClient.invalidateQueries({ queryKey: ["scan-status"] });
+      void queryClient.invalidateQueries({ queryKey: stationQueryKey });
     },
-    [ensureAudioContext, enforceCacheLimit, getTrackKey, touchCacheKey]
-  )
+    onError: handleControlError
+  });
 
-  const playBufferAt = useCallback(
-    async (album: string, track: string, position: number, durationHint?: number) => {
-      const requestId = ++playbackRequestIdRef.current
-      const ctx = ensureAudioContext()
-      const result = await ensureTrackEntry(album, track, durationHint)
-      if (!result || !result.entry.audioBuffer) {
-        return
-      }
-      if (requestId !== playbackRequestIdRef.current) {
-        return
-      }
-      const { key, entry } = result
-      const buffer = entry.audioBuffer!
-      const clampedPosition = Math.max(0, Math.min(position, buffer.duration))
-      stopCurrentSource()
-      if (requestId !== playbackRequestIdRef.current) {
-        return
-      }
-      const source = ctx.createBufferSource()
-      source.buffer = buffer
-      const destination = gainNodeRef.current ?? ctx.destination
-      source.connect(destination)
-      currentSourceRef.current = source
-      if (ctx.state === "suspended") {
-        await ctx.resume()
-      }
-      if (requestId !== playbackRequestIdRef.current) {
-        stopCurrentSource()
-        return
-      }
-      const startTime = ctx.currentTime + 0.02
-      source.start(startTime, clampedPosition)
-      playbackAnchorRef.current = {
-        trackKey: key,
-        startPosition: clampedPosition,
-        contextStart: startTime,
-      }
-      pausedPositionRef.current = null
-      setSeekValue(clampedPosition)
-      source.onended = () => {
-        if (requestId !== playbackRequestIdRef.current) {
-          return
-        }
-        if (playbackAnchorRef.current?.trackKey === key) {
-          playbackAnchorRef.current = null
-          pausedPositionRef.current = entry.duration ?? buffer.duration
-        }
-        currentSourceRef.current = null
-      }
-    },
-    [ensureAudioContext, ensureTrackEntry, stopCurrentSource]
-  )
+  const runCommand = (command: () => Promise<StationSnapshot>) => {
+    runProtected(() => commandMutation.mutate(command));
+  };
 
-  const pausePlayback = useCallback(
-    (position: number) => {
-      cancelPendingPlayback()
-      stopCurrentSource()
-      playbackAnchorRef.current = null
-      pausedPositionRef.current = position
-      setSeekValue(position)
-    },
-    [cancelPendingPlayback, stopCurrentSource]
-  )
+  const commandErrorMessage = commandMutationErrorMessage(commandMutation.error);
 
-  const attemptPlayback = useCallback(() => {
-    const ctx = ensureAudioContext()
-    if (ctx.state === "suspended") {
-      return ctx.resume().then(() => {
-        playbackUnlockedRef.current = true
-      })
+  const submitControlPassword = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const password = controlPassword.trim();
+    if (!password) {
+      setControlAuthError("请输入控制密码");
+      return;
     }
-    playbackUnlockedRef.current = true
-    return Promise.resolve()
-  }, [ensureAudioContext])
 
-  const fetchAlbums = useCallback(async () => {
-    try {
-      const { data } = await api.get<AlbumMeta[]>("/api/albums")
-      setAlbums(data)
-      setErrorMessage(null)
-    } catch {
-      setErrorMessage("Unable to load the library. Please verify the Flask backend is running.")
+    setControlToken(password);
+    setControlAuthorized(true);
+    setControlDialogOpen(false);
+    setControlAuthError(null);
+    setControlPasswordValue("");
+
+    const action = pendingControlAction.current;
+    if (action) {
+      action();
     }
-  }, [])
+  };
 
-  const fetchStatus = useCallback(async () => {
-    try {
-      const { data } = await api.get<PlayerStatus>("/api/status")
-      setStatus(data)
-      setErrorMessage(null)
-    } catch {
-      setErrorMessage("Cannot reach the backend. Please check the service or your network.")
-    }
-  }, [])
+  const cancelControlPassword = () => {
+    pendingControlAction.current = null;
+    setControlDialogOpen(false);
+    setControlAuthError(null);
+    setControlPasswordValue("");
+  };
 
+  const seekTo = (positionSeconds: number) => {
+    const clamped = clamp(positionSeconds, 0, Math.max(duration, 0));
+    setScrubPosition(null);
+    runCommand(() => api.seek(STATION_ID, clamped));
+  };
 
-  useEffect(() => {
-    let mounted = true
-    ;(async () => {
-      setIsLoading(true)
-      await Promise.all([fetchAlbums(), fetchStatus()])
-      if (mounted) {
-        setIsLoading(false)
-      }
-    })()
-    return () => {
-      mounted = false
-    }
-  }, [fetchAlbums, fetchStatus])
-
-  useEffect(() => {
-    if (!isDocumentVisible) return
-    const interval = window.setInterval(fetchStatus, STATUS_POLL_MS)
-    return () => window.clearInterval(interval)
-  }, [fetchStatus, isDocumentVisible])
-
-  useEffect(() => {
-    if (isDocumentVisible) {
-      void fetchStatus()
-    }
-  }, [fetchStatus, isDocumentVisible])
-
-  useEffect(() => {
-    if (!selectedAlbum && status?.album) {
-      setSelectedAlbum(status.album)
-    }
-  }, [selectedAlbum, status])
-
-  useEffect(() => {
-    if (!selectedAlbum && albums.length) {
-      setSelectedAlbum(albums[0].album)
-    }
-  }, [albums, selectedAlbum])
-
-  useEffect(() => {
-    const key = getTrackKey(status?.album, status?.track)
-    if (!key || !status?.album || !status?.track) {
-      currentTrackKeyRef.current = null
-      resetPlaybackState()
-      setSeekValue(0)
-      return
-    }
-    if (currentTrackKeyRef.current === key) {
-      return
-    }
-    currentTrackKeyRef.current = key
-    resetPlaybackState()
-    pausedPositionRef.current = status.position ?? 0
-    setSeekValue(status.position ?? 0)
-    ensureTrackEntry(status.album, status.track, status.duration).catch(() => {
-      setErrorMessage("Failed to fetch audio data.")
-    })
-  }, [
-    ensureTrackEntry,
-    getTrackKey,
-    resetPlaybackState,
-    status?.album,
-    status?.duration,
-    status?.position,
-    status?.track,
-  ])
-
-  useEffect(() => {
-    if (!status || isSeeking) return
-    if (!status.is_playing) {
-      setSeekValue(status.position ?? 0)
-    }
-  }, [status, isSeeking])
-
-  useEffect(() => {
-    if (!status?.album || !status?.track) {
-      return
-    }
-    const key = getTrackKey(status.album, status.track)
-    if (!key) {
-      return
-    }
-    const desiredPosition = status.position ?? 0
-    const syncPlayback = async () => {
-      if (!status.is_playing) {
-        pausePlayback(desiredPosition)
-        return
-      }
-      const ctx = audioCtxRef.current
-      const anchor = playbackAnchorRef.current
-      if (ctx && anchor && anchor.trackKey === key) {
-        const elapsed = Math.max(0, ctx.currentTime - anchor.contextStart)
-        const localPosition = anchor.startPosition + elapsed
-        if (Math.abs(localPosition - desiredPosition) <= 0.5) {
-          return
-        }
-      }
-      await attemptPlayback()
-      await playBufferAt(status.album!, status.track!, desiredPosition, status.duration)
-    }
-    void syncPlayback()
-  }, [
-    attemptPlayback,
-    getTrackKey,
-    pausePlayback,
-    playBufferAt,
-    status?.album,
-    status?.duration,
-    status?.is_playing,
-    status?.position,
-    status?.track,
-  ])
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", darkMode)
-  }, [darkMode])
-
-  useEffect(() => {
-    const handleVisibility = () => {
-      setIsDocumentVisible(!document.hidden)
-    }
-    document.addEventListener("visibilitychange", handleVisibility)
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibility)
-    }
-  }, [])
-
-  useEffect(() => {
-    return () => {
-      resetPlaybackState()
-    }
-  }, [resetPlaybackState])
-
-  useEffect(() => {
-    let frameId: number
-    const updatePosition = () => {
-      if (!isSeeking) {
-        const ctx = audioCtxRef.current
-        const anchor = playbackAnchorRef.current
-        if (ctx && anchor && status?.is_playing) {
-          const elapsed = Math.max(0, ctx.currentTime - anchor.contextStart)
-          setSeekValue(anchor.startPosition + elapsed)
-        } else if (!status?.is_playing && pausedPositionRef.current != null) {
-          setSeekValue(pausedPositionRef.current)
-        }
-      }
-      frameId = requestAnimationFrame(updatePosition)
-    }
-    frameId = requestAnimationFrame(updatePosition)
-    return () => cancelAnimationFrame(frameId)
-  }, [isSeeking, status?.is_playing])
-
-  useEffect(() => {
-    return () => {
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop()
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }, [])
-  useEffect(() => {
-    if (playbackUnlockedRef.current) return
-    const handleInteraction = () => {
-      if (playbackUnlockedRef.current) {
-        window.removeEventListener("pointerdown", handleInteraction)
-        window.removeEventListener("keydown", handleInteraction)
-        return
-      }
-      attemptPlayback()
-        .then(() => {
-          window.removeEventListener("pointerdown", handleInteraction)
-          window.removeEventListener("keydown", handleInteraction)
-        })
-        .catch(() => undefined)
-    }
-    window.addEventListener("pointerdown", handleInteraction)
-    window.addEventListener("keydown", handleInteraction)
-    return () => {
-      window.removeEventListener("pointerdown", handleInteraction)
-      window.removeEventListener("keydown", handleInteraction)
-    }
-  }, [attemptPlayback])
-
-  const sendCommand = useCallback(
-    async (endpoint: string, payload?: Record<string, unknown>) => {
-      if (mutatingAction) return
-      setMutatingAction(endpoint)
-      try {
-        const { data } = await api.post<PlayerStatus>(endpoint, payload ?? {})
-        setStatus(data)
-        setErrorMessage(null)
-      } catch {
-        setErrorMessage("Action failed, please try again later.")
-      } finally {
-        setMutatingAction(null)
-      }
-    },
-    [mutatingAction]
-  )
-
-  const togglePlay = () => {
-    if (!status?.album || !status?.track) return
-    if (status.is_playing) {
-      const ctx = audioCtxRef.current
-      const anchor = playbackAnchorRef.current
-      let currentPosition = seekValue
-      if (ctx && anchor) {
-        const elapsed = Math.max(0, ctx.currentTime - anchor.contextStart)
-        currentPosition = anchor.startPosition + elapsed
-      }
-      pausePlayback(currentPosition)
-      sendCommand("/api/pause")
-    } else {
-      const resumePosition = pausedPositionRef.current ?? status.position ?? 0
-      void attemptPlayback()
-        .then(() => playBufferAt(status.album!, status.track!, resumePosition, status.duration))
-        .catch(() => undefined)
-      sendCommand("/api/play")
-    }
-  }
-
-  const handleNext = () => {
-    cancelPendingPlayback()
-    pausedPositionRef.current = null
-    playbackAnchorRef.current = null
-    stopCurrentSource()
-    setSeekValue(0)
-    sendCommand("/api/next")
-  }
-
-  const handlePrevious = () => {
-    cancelPendingPlayback()
-    pausedPositionRef.current = null
-    playbackAnchorRef.current = null
-    stopCurrentSource()
-    setSeekValue(0)
-    sendCommand("/api/previous")
-  }
-
-  const toggleMode = () => {
-    if (!status) return
-    const mode = status.mode === "random" ? "sequential" : "random"
-    sendCommand("/api/set_mode", { mode })
-  }
-
-  const handleSeekCommit = () => {
-    setIsSeeking(false)
-    pausePlayback(seekValue)
-    sendCommand("/api/seek", { position: seekValue })
-  }
-
-  const handlePlayTrack = (albumName: string, filename: string) => {
-    void attemptPlayback().catch(() => undefined)
-    pausedPositionRef.current = null
-    resetPlaybackState()
-    sendCommand("/api/play_track", { album: albumName, filename })
-  }
-
-  const activeAlbum =
-    albums.find((album) => album.album === selectedAlbum) ||
-    (status?.album ? albums.find((album) => album.album === status.album) : undefined)
-
-  const coverImage = buildUrl(status?.cover_url || activeAlbum?.cover_url)
-
-  const duration = status?.duration ?? 0
-  const currentPosition = seekValue
-
-  const isBusy = Boolean(mutatingAction)
+  const commandPending = commandMutation.isPending;
+  const empty = !albumsQuery.isLoading && albums.length === 0;
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-100 text-slate-900 transition dark:bg-slate-900 dark:text-white">
-      <header className="flex items-center justify-between gap-4 border-b border-slate-200 bg-white/90 px-6 py-4 shadow-sm backdrop-blur dark:border-slate-800 dark:bg-slate-900/80">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-widest text-brand-500">Live Radio</p>
-          <h1 className="text-2xl font-semibold">Video Killed the Radio Star</h1>
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <Radio size={24} aria-hidden="true" />
+          <div>
+            <h1>VKRS</h1>
+            <span>{systemQuery.data?.defaultStationId ?? STATION_ID}</span>
+          </div>
         </div>
-        <div className="flex items-center gap-3">
-          {errorMessage && (
-            <span className="rounded-full bg-red-100 px-3 py-1 text-sm text-red-600 dark:bg-red-500/20 dark:text-red-200">
-              {errorMessage}
-            </span>
-          )}
+        <div className="topbar-actions">
+          <StatusPill state={connectionState} errorCount={eventErrorCount} />
+          <ControlPill
+            required={controlAuthRequired}
+            authorized={controlAuthorized}
+            onForget={() => {
+              clearControlToken();
+              setControlAuthorized(false);
+            }}
+          />
           <button
+            className="text-button"
             type="button"
-            className="flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium shadow hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800"
-            onClick={() => setDarkMode((prev) => !prev)}
+            onClick={() => runProtected(() => scanMutation.mutate())}
+            disabled={scanMutation.isPending || scanStatusQuery.data?.scanning}
           >
-            {darkMode ? <SunIcon className="h-4 w-4" /> : <MoonIcon className="h-4 w-4" />}
-            {darkMode ? "Light" : "Dark"}
+            <RotateCw size={16} className={scanMutation.isPending || scanStatusQuery.data?.scanning ? "spin" : ""} />
+            扫描
           </button>
         </div>
       </header>
 
-      <div className="flex flex-1 overflow-hidden">
-        <aside className="hidden w-64 flex-shrink-0 border-r border-slate-200 bg-white/80 p-4 backdrop-blur lg:block dark:border-slate-800 dark:bg-slate-900/40">
-          <div className="flex items-center justify-between">
-            <h2 className="text-lg font-semibold">Albums</h2>
-            <span className="text-xs text-slate-500">{albums.length}</span>
+      <main className="workspace">
+        <aside className="album-rail" aria-label="专辑">
+          <div className="panel-heading">
+            <ListMusic size={18} aria-hidden="true" />
+            <span>曲库</span>
+            <strong>{totalTracks}</strong>
           </div>
-          <div className="mt-4 space-y-2 overflow-y-auto pr-2">
-            {albums.map((album) => {
-              const isActive = album.album === selectedAlbum
-              return (
-                <button
-                  key={album.album}
-                  type="button"
-                  onClick={() => setSelectedAlbum(album.album)}
-                  className={classNames(
-                    "flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left transition",
-                    isActive
-                      ? "border-brand-200 bg-brand-50 text-brand-700 dark:border-brand-500/40 dark:bg-brand-500/10"
-                      : "border-transparent bg-white/70 hover:border-brand-100 dark:bg-slate-800/60"
-                  )}
-                >
-                  <div className="h-12 w-12 overflow-hidden rounded-lg bg-slate-200 shadow-inner dark:bg-slate-700">
-                    {album.cover_url ? (
-                      <img
-                        src={buildUrl(album.cover_url)}
-                        alt={album.album}
-                        className="h-full w-full object-cover"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-xs text-slate-400">
-                        No Cover
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex-1">
-                    <p className="font-medium leading-tight">{album.album}</p>
-                    <p className="text-xs text-slate-500">{album.tracks.length} tracks</p>
-                  </div>
-                </button>
-              )
-            })}
-            {!albums.length && !isLoading && (
-              <p className="text-sm text-slate-500">No albums found yet. Place FLAC files inside the music directory.</p>
+          <div className="album-list">
+            {albumsQuery.isLoading ? (
+              <LoadingRows />
+            ) : empty ? (
+              <EmptyState />
+            ) : (
+              albums.map((album) => (
+                <AlbumButton
+                  key={album.id}
+                  album={album}
+                  selected={album.id === selectedAlbum?.id}
+                  onSelect={() => setSelectedAlbumId(album.id)}
+                />
+              ))
             )}
           </div>
         </aside>
 
-        <main className="flex flex-1 flex-col overflow-hidden">
-          <section className="flex-1 overflow-y-auto p-4 sm:p-6">
-            <div className="rounded-3xl bg-white/90 p-6 shadow dark:bg-slate-800/60">
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <p className="text-xs uppercase tracking-[0.3em] text-brand-500">On Air</p>
-                  <h2 className="text-2xl font-semibold">
-                    {activeAlbum ? activeAlbum.album : isLoading ? "Loading..." : "Not selected"}
-                  </h2>
-                </div>
-                <div className="flex items-center gap-3">
-                  <IconButton label="Previous track" onClick={handlePrevious} disabled={isBusy || !status}>
-                    <PrevIcon className="h-5 w-5" />
-                  </IconButton>
-                  <IconButton label={status?.is_playing ? "Pause" : "Play"} onClick={togglePlay} disabled={isBusy || !status}>
-                    {status?.is_playing ? <PauseIcon className="h-6 w-6" /> : <PlayIcon className="h-6 w-6" />}
-                  </IconButton>
-                  <IconButton label="Next track" onClick={handleNext} disabled={isBusy || !status}>
-                    <NextIcon className="h-5 w-5" />
-                  </IconButton>
-                  <IconButton
-                    label="Toggle shuffle"
-                    onClick={toggleMode}
-                    disabled={isBusy || !status}
-                    active={status?.mode === "random"}
-                  >
-                    {status?.mode === "random" ? (
-                      <ShuffleIcon className="h-5 w-5" />
-                    ) : (
-                      <RepeatIcon className="h-5 w-5" />
-                    )}
-                  </IconButton>
-                </div>
-              </div>
-
-              <div className="mt-6">
-                {isLoading ? (
-                  <div className="space-y-3">
-                    {Array.from({ length: 6 }).map((_, idx) => (
-                      <div key={idx} className="h-14 animate-pulse rounded-2xl bg-slate-200/80 dark:bg-slate-700/40" />
-                    ))}
-                  </div>
-                ) : activeAlbum ? (
-                  <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-100 dark:divide-slate-700 dark:border-slate-700/50">
-                    {activeAlbum.tracks.map((track) => {
-                      const isCurrent = status?.album === activeAlbum.album && status?.track === track.filename
-                      return (
-                        <button
-                          key={track.filename}
-                          type="button"
-                          onClick={() => handlePlayTrack(activeAlbum.album, track.filename)}
-                          className={classNames(
-                            "flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition hover:bg-slate-50 dark:hover:bg-slate-700/40",
-                            isCurrent && "bg-brand-50/80 text-brand-700 dark:bg-brand-500/20"
-                          )}
-                          disabled={isBusy}
-                        >
-                          <div>
-                            <p className="text-sm font-medium">{track.title}</p>
-                            <p className="text-xs text-slate-500">{track.filename}</p>
-                          </div>
-                          <div className="flex items-center gap-3 text-xs text-slate-500">
-                            {isCurrent && (
-                              <span className="rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-brand-700 dark:bg-brand-500/30">
-                                Now Playing
-                              </span>
-                            )}
-                            <span>{formatTime(track.duration)}</span>
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
-                ) : (
-                  <div className="rounded-2xl border border-dashed border-slate-300 p-10 text-center text-slate-500 dark:border-slate-700">
-                    Select an album on the left to view its tracks.
-                  </div>
-                )}
-              </div>
-            </div>
-          </section>
-        </main>
-
-        <aside className="hidden w-80 flex-shrink-0 border-l border-slate-200 bg-white/60 p-6 backdrop-blur xl:block dark:border-slate-800 dark:bg-slate-900/30">
-          <div className="space-y-4">
-            <div className="overflow-hidden rounded-3xl bg-slate-100 shadow-inner dark:bg-slate-800">
-              {coverImage ? (
-                <img src={coverImage} alt={status?.album ?? "Cover"} className="h-64 w-full object-cover" />
-              ) : (
-                <div className="flex h-64 w-full items-center justify-center bg-gradient-to-br from-brand-200/60 to-brand-500/20 text-sm text-brand-700">
-                  Waiting for cover art
-                </div>
-              )}
-            </div>
+        <section className="track-panel" aria-label="曲目">
+          <div className="section-title">
             <div>
-              <p className="text-xs uppercase tracking-[0.3em] text-brand-500">Now Playing</p>
-              <h3 className="mt-2 text-xl font-semibold">{status?.title ?? "Unavailable"}</h3>
-              <p className="text-sm text-slate-500">{status?.album ?? "No album selected"}</p>
+              <h2>{selectedAlbum?.title ?? "曲目"}</h2>
+              <p>{selectedAlbum?.albumArtist ?? scanStatusText(scanStatusQuery.data?.lastTrackCount ?? totalTracks)}</p>
             </div>
-            <dl className="space-y-3 text-sm">
-              <div className="flex items-center justify-between">
-                <dt className="text-slate-500">Mode</dt>
-                <dd className="font-medium">{status?.mode === "random" ? "Shuffle" : "Sequential"}</dd>
-              </div>
-              <div className="flex items-center justify-between">
-                <dt className="text-slate-500">Progress</dt>
-                <dd className="font-mono text-sm">
-                  {formatTime(currentPosition)} / {formatTime(duration)}
-                </dd>
-              </div>
-            </dl>
+            {scanStatusQuery.data?.scanning ? <Loader2 className="spin muted-icon" size={20} /> : <Disc3 className="muted-icon" size={20} />}
           </div>
+
+          <div className="track-list">
+            {selectedAlbum?.tracks.map((track) => (
+              <TrackRow
+                key={track.id}
+                track={track}
+                current={station?.track?.id === track.id}
+                disabled={commandPending}
+                onPlay={() => runCommand(() => api.playTrack(STATION_ID, track.id))}
+              />
+            ))}
+          </div>
+        </section>
+
+        <aside className="now-panel" aria-label="当前播放">
+          <CoverArt title={station?.track?.albumTitle ?? "VKRS"} coverUrl={currentCoverUrl} large />
+          <div className="now-copy">
+            <span className="eyebrow">正在播放</span>
+            <h2>{station?.track?.title ?? "未选择曲目"}</h2>
+            <p>{station?.track?.albumTitle ?? "等待曲库扫描"}</p>
+          </div>
+          <div className="timeline-stats">
+            <Stat icon={<Users size={15} />} label="监听" value={`${displayListenerCount}`} />
+            <Stat label="版本" value={station?.version.toString() ?? "-"} />
+            <Stat label="模式" value={station?.mode === "SHUFFLE" ? "随机" : "顺序"} />
+            <Stat label="位置" value={`${formatTime(displayPosition)} / ${formatTime(duration)}`} />
+            <Stat icon={<Clock3 size={15} />} label="偏差" value={formatOffset(serverOffsetMs)} />
+            <Stat icon={<FileAudio size={15} />} label="格式" value={audioSupport.label} />
+          </div>
+          <div className="console-note">
+            <span>快照 {formatRelativeTime(lastSnapshotAt)}</span>
+            <span>{station?.track?.mimeType ?? "无曲目"}</span>
+          </div>
+          {audioState.locked ? (
+            <button className="primary-button" type="button" onClick={unlockAudio}>
+              <Volume2 size={18} />
+              启用音频
+            </button>
+          ) : null}
+          {station?.track && audioSupport.level === "unsupported" ? (
+            <div className="inline-error">{audioSupport.label}</div>
+          ) : null}
+          {audioState.error ? <div className="inline-error">{audioState.error}</div> : null}
+          {commandErrorMessage ? <div className="inline-error">{commandErrorMessage}</div> : null}
+          {scanMutation.data?.errors.length ? <div className="inline-error">{scanMutation.data.errors[0]}</div> : null}
         </aside>
-      </div>
+      </main>
 
-      <footer className="border-t border-slate-200 bg-white/90 px-4 py-4 shadow-inner dark:border-slate-800 dark:bg-slate-900/80">
-        <div className="mx-auto flex w-full max-w-5xl flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-sm font-semibold">{status?.title ?? "Not playing"}</p>
-              <p className="text-xs text-slate-500">{status?.album}</p>
-            </div>
-            <div className="flex gap-2">
-              <IconButton label="Previous track" onClick={handlePrevious} disabled={isBusy || !status}>
-                <PrevIcon className="h-4 w-4" />
-              </IconButton>
-              <IconButton label={status?.is_playing ? "Pause" : "Play"} onClick={togglePlay} disabled={isBusy || !status}>
-                {status?.is_playing ? <PauseIcon className="h-5 w-5" /> : <PlayIcon className="h-5 w-5" />}
-              </IconButton>
-              <IconButton label="Next track" onClick={handleNext} disabled={isBusy || !status}>
-                <NextIcon className="h-4 w-4" />
-              </IconButton>
-            </div>
+      <footer className="player-bar">
+        <div className="player-track">
+          <CoverArt title={station?.track?.albumTitle ?? "VKRS"} coverUrl={currentCoverUrl} />
+          <div>
+            <strong>{station?.track?.title ?? "无播放曲目"}</strong>
+            <span>{station?.track?.albumTitle ?? "main"}</span>
           </div>
-          <div className="flex items-center gap-3 text-xs text-slate-500">
-            <span className="font-mono text-sm">{formatTime(currentPosition)}</span>
-            <input
-              type="range"
-              min={0}
-              max={duration || 0}
-              step={1}
-              value={Math.min(currentPosition, duration || 0)}
-              disabled={!duration || isBusy}
-              className="flex-1 accent-brand-500"
-              onChange={(event) => {
-                setIsSeeking(true)
-                setSeekValue(Number(event.target.value))
-              }}
-              onPointerUp={handleSeekCommit}
-              onKeyUp={(event) => {
-                if (
-                  [
-                    "ArrowLeft",
-                    "ArrowRight",
-                    "ArrowUp",
-                    "ArrowDown",
-                    "Home",
-                    "End",
-                    "PageUp",
-                    "PageDown",
-                    "Enter",
-                    " ",
-                    "Spacebar",
-                  ].includes(event.key)
-                ) {
-                  handleSeekCommit()
-                }
-              }}
-            />
-            <span className="font-mono text-sm">{formatTime(duration)}</span>
-          </div>
+        </div>
+
+        <div className="transport">
+          <button
+            className="icon-button"
+            type="button"
+            title="上一首"
+            aria-label="上一首"
+            disabled={commandPending || !station?.track}
+            onClick={() => runCommand(() => api.previous(STATION_ID))}
+          >
+            <SkipBack size={19} />
+          </button>
+          <button
+            className="icon-button primary"
+            type="button"
+            title={station?.playing ? "暂停" : "播放"}
+            aria-label={station?.playing ? "暂停" : "播放"}
+            disabled={commandPending || !station?.track}
+            onClick={() => runCommand(() => (station?.playing ? api.pause(STATION_ID) : api.play(STATION_ID)))}
+          >
+            {station?.playing ? <Pause size={22} /> : <Play size={22} />}
+          </button>
+          <button
+            className="icon-button"
+            type="button"
+            title="下一首"
+            aria-label="下一首"
+            disabled={commandPending || !station?.track}
+            onClick={() => runCommand(() => api.next(STATION_ID))}
+          >
+            <SkipForward size={19} />
+          </button>
+          <button
+            className={`icon-button ${station?.mode === "SHUFFLE" ? "active" : ""}`}
+            type="button"
+            title="随机"
+            aria-label="随机"
+            disabled={commandPending}
+            onClick={() => {
+              const nextMode: PlaybackMode = station?.mode === "SHUFFLE" ? "SEQUENTIAL" : "SHUFFLE";
+              runCommand(() => api.setMode(STATION_ID, nextMode));
+            }}
+          >
+            <Shuffle size={18} />
+          </button>
+        </div>
+
+        <div className="progress-wrap">
+          <span>{formatTime(displayPosition)}</span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(duration, 1)}
+            step={0.1}
+            value={clamp(displayPosition, 0, Math.max(duration, 1))}
+            disabled={!station?.track || duration <= 0}
+            onChange={(event) => setScrubPosition(Number(event.currentTarget.value))}
+            onPointerUp={(event) => seekTo(Number(event.currentTarget.value))}
+            onKeyUp={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                seekTo(Number(event.currentTarget.value));
+              }
+            }}
+          />
+          <span>{formatTime(duration)}</span>
         </div>
       </footer>
 
+      {controlDialogOpen ? (
+        <div className="modal-backdrop">
+          <form className="auth-modal" onSubmit={submitControlPassword}>
+            <div className="auth-modal-title">
+              <KeyRound size={20} aria-hidden="true" />
+              <h2>控制密码</h2>
+            </div>
+            <input
+              autoFocus
+              type="password"
+              value={controlPassword}
+              onChange={(event) => setControlPasswordValue(event.currentTarget.value)}
+              placeholder="Password"
+              aria-label="控制密码"
+            />
+            {controlAuthError ? <div className="inline-error compact">{controlAuthError}</div> : null}
+            <div className="auth-actions">
+              <button className="text-button" type="button" onClick={cancelControlPassword}>
+                取消
+              </button>
+              <button className="primary-button" type="submit">
+                授权
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </div>
-  )
+  );
 }
 
-const PlayIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
-    <path d="M7 4l14 8-14 8z" />
-  </svg>
-)
+function StatusPill({ state, errorCount }: { state: StationConnectionState; errorCount: number }) {
+  const connected = state === "connected";
+  return (
+    <span className={`status-pill ${connected ? "connected" : "offline"}`}>
+      {connected ? <Wifi size={15} /> : <WifiOff size={15} />}
+      {connected ? "已同步" : state === "connecting" ? "连接中" : `断开 ${errorCount || ""}`}
+    </span>
+  );
+}
 
-const PauseIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
-    <path d="M6 4h4v16H6zM14 4h4v16h-4z" />
-  </svg>
-)
+function ControlPill({
+  required,
+  authorized,
+  onForget
+}: {
+  required: boolean;
+  authorized: boolean;
+  onForget: () => void;
+}) {
+  if (!required) {
+    return (
+      <span className="status-pill offline">
+        <Lock size={15} />
+        未设密码
+      </span>
+    );
+  }
 
-const NextIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
-    <path d="M5 5l10 7-10 7zM17 5h2v14h-2z" />
-  </svg>
-)
+  if (!authorized) {
+    return (
+      <span className="status-pill">
+        <Lock size={15} />
+        控制锁定
+      </span>
+    );
+  }
 
-const PrevIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
-    <path d="M19 5L9 12l10 7zM5 5h2v14H5z" />
-  </svg>
-)
+  return (
+    <button className="status-pill control-pill-button connected" type="button" onClick={onForget}>
+      <KeyRound size={15} />
+      已授权
+    </button>
+  );
+}
 
-const ShuffleIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-    <path d="M16 3h5v5" />
-    <path d="M4 20l15-15" />
-    <path d="M21 16v5h-5" />
-    <path d="M15 15l6 6" />
-    <path d="M4 4l5 5" />
-  </svg>
-)
+function AlbumButton({ album, selected, onSelect }: { album: Album; selected: boolean; onSelect: () => void }) {
+  return (
+    <button className={`album-button ${selected ? "selected" : ""}`} type="button" onClick={onSelect}>
+      <CoverArt title={album.title} coverUrl={album.coverUrl} />
+      <span>
+        <strong>{album.title}</strong>
+        <small>{album.albumArtist ?? `${album.trackCount} 首`}</small>
+      </span>
+    </button>
+  );
+}
 
-const RepeatIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-    <path d="M17 1l4 4-4 4" />
-    <path d="M3 11V9a4 4 0 014-4h14" />
-    <path d="M7 23l-4-4 4-4" />
-    <path d="M21 13v2a4 4 0 01-4 4H3" />
-  </svg>
-)
+function TrackRow({
+  track,
+  current,
+  disabled,
+  onPlay
+}: {
+  track: Track;
+  current: boolean;
+  disabled: boolean;
+  onPlay: () => void;
+}) {
+  const index = track.trackNumber ? String(track.trackNumber).padStart(2, "0") : "--";
+  return (
+    <button className={`track-row ${current ? "current" : ""}`} type="button" onClick={onPlay} disabled={disabled}>
+      <span className="track-index">{index}</span>
+      <span className="track-main">
+        <strong>{track.title}</strong>
+        <small>{track.artist ?? track.fileName}</small>
+      </span>
+      <span className="track-time">{formatTime(track.durationSeconds)}</span>
+      <Play size={16} aria-hidden="true" />
+    </button>
+  );
+}
 
-const SunIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-    <circle cx="12" cy="12" r="4" />
-    <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2m-3.07-7.07l-1.41 1.41M6.34 17.66l-1.41 1.41" />
-  </svg>
-)
+function CoverArt({ title, coverUrl, large = false }: { title: string; coverUrl: string | null; large?: boolean }) {
+  const initials = useMemo(() => title.slice(0, 2).toUpperCase(), [title]);
+  const [failed, setFailed] = useState(false);
 
-const MoonIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-    <path d="M21 12.79A9 9 0 1111.21 3a7 7 0 109.79 9.79z" />
-  </svg>
-)
+  useEffect(() => setFailed(false), [coverUrl]);
 
-export default App
+  if (coverUrl && !failed) {
+    return (
+      <div className={`cover ${large ? "large" : ""}`}>
+        <img src={apiUrl(coverUrl)} alt={title} onError={() => setFailed(true)} />
+      </div>
+    );
+  }
+
+  return <div className={`cover placeholder ${large ? "large" : ""}`}>{initials}</div>;
+}
+
+function Stat({ icon, label, value }: { icon?: ReactNode; label: string; value: string }) {
+  return (
+    <div className="stat">
+      <span>{icon}{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function LoadingRows() {
+  return (
+    <>
+      <div className="skeleton-row" />
+      <div className="skeleton-row" />
+      <div className="skeleton-row" />
+    </>
+  );
+}
+
+function EmptyState() {
+  return (
+    <div className="empty-state">
+      <Disc3 size={24} />
+      <strong>曲库为空</strong>
+      <span>等待扫描结果</span>
+    </div>
+  );
+}
+
+function useDisplayPosition(snapshot: StationSnapshot | null, audioTime: number, preferServerTime: boolean) {
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    if (!snapshot?.playing) {
+      return;
+    }
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [snapshot?.playing]);
+
+  return useMemo(() => {
+    if (!snapshot?.track) {
+      return 0;
+    }
+    if (!preferServerTime && audioTime > 0) {
+      return audioTime;
+    }
+    if (!snapshot.playing) {
+      return snapshot.currentPositionSeconds;
+    }
+    const elapsed = Math.max(0, now - snapshot.serverTimeEpochMillis) / 1000;
+    return clamp(snapshot.currentPositionSeconds + elapsed, 0, snapshot.track.durationSeconds || Number.MAX_SAFE_INTEGER);
+  }, [audioTime, now, preferServerTime, snapshot]);
+}
+
+function scanStatusText(trackCount: number) {
+  return trackCount > 0 ? `${trackCount} 首曲目` : "未扫描";
+}
+
+function formatTime(seconds: number | null | undefined): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds < 0) {
+    return "0:00";
+  }
+  const totalSeconds = Math.floor(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rest = totalSeconds % 60;
+  return `${minutes}:${rest.toString().padStart(2, "0")}`;
+}
+
+function formatOffset(offsetMs: number | null): string {
+  if (offsetMs === null || !Number.isFinite(offsetMs)) {
+    return "-";
+  }
+  const sign = offsetMs >= 0 ? "+" : "-";
+  return `${sign}${Math.abs(offsetMs)}ms`;
+}
+
+function formatRelativeTime(epochMillis: number | null): string {
+  if (!epochMillis) {
+    return "-";
+  }
+  const seconds = Math.max(0, Math.round((Date.now() - epochMillis) / 1000));
+  if (seconds < 2) {
+    return "刚刚";
+  }
+  if (seconds < 60) {
+    return `${seconds}s 前`;
+  }
+  return `${Math.floor(seconds / 60)}m 前`;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function isUnauthorizedError(error: Error | null): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
+function commandMutationErrorMessage(error: Error | null): string | null {
+  if (!error || isUnauthorizedError(error)) {
+    return null;
+  }
+  return error.message;
+}
